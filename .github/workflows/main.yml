@@ -53,18 +53,24 @@ jobs:
           Set-Service -Name TermService -StartupType Automatic
           Start-Service -Name TermService
 
-      - name: Abrir tunel TCP e manter sessao (mstsc)
+      - name: Abrir tunel TCP (bore) e manter sessao (mstsc)
         env:
           MINUTES: ${{ inputs.session_minutes }}
         run: |
-          $outLog = Join-Path $env:RUNNER_TEMP 'pinggy_out.txt'
-          $errLog = Join-Path $env:RUNNER_TEMP 'pinggy_err.txt'
+          $zip = Join-Path $env:RUNNER_TEMP 'bore.zip'
+          $boreDir = Join-Path $env:RUNNER_TEMP 'bore'
+          Invoke-WebRequest -Uri 'https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-pc-windows-msvc.zip' -OutFile $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath $boreDir -Force
+          $boreExe = Join-Path $boreDir 'bore.exe'
+          if (-not (Test-Path $boreExe)) { throw 'bore.exe nao encontrado.' }
 
-          function Start-PinggyTunnel {
+          $outLog = Join-Path $env:RUNNER_TEMP 'bore_out.txt'
+          $errLog = Join-Path $env:RUNNER_TEMP 'bore_err.txt'
+
+          function Start-BoreTunnel {
             if (Test-Path $outLog) { Remove-Item $outLog -Force }
             if (Test-Path $errLog) { Remove-Item $errLog -Force }
-            $sshArgs = '-p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -R0:127.0.0.1:3389 tcp@a.pinggy.io'
-            $proc = Start-Process -FilePath 'ssh.exe' -ArgumentList $sshArgs -RedirectStandardOutput $outLog -RedirectStandardError $errLog -NoNewWindow -PassThru
+            $proc = Start-Process -FilePath $boreExe -ArgumentList 'local 3389 --to bore.pub' -RedirectStandardOutput $outLog -RedirectStandardError $errLog -NoNewWindow -PassThru
 
             $addr = ''
             for ($i = 0; $i -lt 30; $i++) {
@@ -72,7 +78,7 @@ jobs:
               $text = ''
               if (Test-Path $outLog) { $text += (Get-Content $outLog -Raw -ErrorAction SilentlyContinue) }
               if (Test-Path $errLog) { $text += "`n" + (Get-Content $errLog -Raw -ErrorAction SilentlyContinue) }
-              if ($text -match 'tcp://([a-zA-Z0-9\.\-]+:\d+)') {
+              if ($text -match '(bore\.pub:\d+)') {
                 $addr = $Matches[1]
                 break
               }
@@ -80,21 +86,21 @@ jobs:
             }
 
             if ([string]::IsNullOrWhiteSpace($addr)) {
-              Write-Host 'Log do tunel:'
+              Write-Host 'Log do bore:'
               if (Test-Path $outLog) { Get-Content $outLog -ErrorAction SilentlyContinue }
               if (Test-Path $errLog) { Get-Content $errLog -ErrorAction SilentlyContinue }
-              throw 'Nao foi possivel obter endereco TCP do Pinggy.'
+              throw 'Nao foi possivel abrir o tunel bore.pub.'
             }
             return @{ Proc = $proc; Addr = $addr }
           }
 
-          $tunnel = Start-PinggyTunnel
+          $tunnel = Start-BoreTunnel
           $end = (Get-Date).AddMinutes([int]$env:MINUTES)
 
           while ((Get-Date) -lt $end) {
             if ($tunnel.Proc.HasExited) {
-              Write-Host 'Tunel expirou (limite de 60 min gratis) - reconectando automaticamente...'
-              $tunnel = Start-PinggyTunnel
+              Write-Host 'Tunel caiu - reconectando automaticamente...'
+              $tunnel = Start-BoreTunnel
             }
             $remaining = [math]::Ceiling(($end - (Get-Date)).TotalMinutes)
             Write-Host "mstsc -> $($tunnel.Addr)  |  Usuario: runneradmin  |  Restante: $remaining min"
