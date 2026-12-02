@@ -1,4 +1,4 @@
-name: Cloud PC - Windows 2022 (Tailscale + RDP)
+name: Cloud PC - RDP Direto (mstsc sem instalar nada)
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: cloud-pc-rdp
+  group: cloud-pc-rdp-direto
   cancel-in-progress: false
 
 jobs:
@@ -25,18 +25,14 @@ jobs:
         shell: pwsh
 
     steps:
-      - name: Validar configuracoes e secrets
+      - name: Validar configuracoes e senha
         env:
           MINUTES: ${{ inputs.session_minutes }}
-          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
           RDP_PASS: ${{ secrets.RDP_PASSWORD != '' && secrets.RDP_PASSWORD || secrets.RUSTDESK_PASSWORD }}
         run: |
           $minutes = 0
           if (-not [int]::TryParse($env:MINUTES, [ref]$minutes) -or $minutes -lt 15 -or $minutes -gt 300) {
             throw 'session_minutes precisa ser um numero inteiro entre 15 e 300.'
-          }
-          if ([string]::IsNullOrWhiteSpace($env:TS_KEY)) {
-            throw 'Adicione o secret TAILSCALE_AUTH_KEY no repositorio.'
           }
           if ([string]::IsNullOrWhiteSpace($env:RDP_PASS) -or $env:RDP_PASS.Length -lt 8) {
             throw 'Adicione o secret RDP_PASSWORD (ou mantenha RUSTDESK_PASSWORD) com pelo menos 8 caracteres.'
@@ -48,67 +44,64 @@ jobs:
         run: |
           net user runneradmin "$env:RDP_PASS" /active:yes
           if ($LASTEXITCODE -ne 0) {
-            throw 'Falha ao definir senha do runneradmin. Use uma senha forte (maiuscula, minuscula, numero e simbolo).'
+            throw 'Falha ao definir senha do runneradmin. Use senha forte (maiuscula, minuscula, numero e simbolo).'
           }
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1
           Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
-          New-NetFirewallRule -DisplayName 'RDP-Tailscale-3389' -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
+          New-NetFirewallRule -DisplayName 'RDP-3389' -Direction Inbound -Protocol TCP -LocalPort 3389 -Action Allow -Profile Any -ErrorAction SilentlyContinue | Out-Null
           Set-Service -Name TermService -StartupType Automatic
           Start-Service -Name TermService
 
-      - name: Instalar e conectar Tailscale
-        timeout-minutes: 10
-        env:
-          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-        run: |
-          $msi = Join-Path $env:RUNNER_TEMP 'tailscale.msi'
-          Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' -OutFile $msi
-          $proc = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "Instalacao do Tailscale falhou (exit $($proc.ExitCode))." }
-
-          $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
-          for ($i = 0; $i -lt 30; $i++) {
-            if (Test-Path $ts) { break }
-            Start-Sleep -Seconds 2
-          }
-          if (-not (Test-Path $ts)) { throw 'tailscale.exe nao encontrado apos instalacao.' }
-
-          & $ts up --authkey="$env:TS_KEY" --hostname="github-cloud-pc" --unattended
-          if ($LASTEXITCODE -ne 0) { throw 'Falha ao autenticar no Tailscale. Verifique TAILSCALE_AUTH_KEY.' }
-
-          $ip = ''
-          for ($i = 0; $i -lt 15; $i++) {
-            $ip = (& $ts ip -4 2>$null | Select-Object -First 1).Trim()
-            if ($ip -match '^\d+\.\d+\.\d+\.\d+$') { break }
-            Start-Sleep -Seconds 2
-          }
-          if (-not ($ip -match '^\d+\.\d+\.\d+\.\d+$')) { throw 'Nao foi possivel obter o IP do Tailscale.' }
-
-          "TAILSCALE_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      - name: Sessao ativa - conectar via mstsc
+      - name: Abrir tunel TCP e manter sessao (mstsc)
         env:
           MINUTES: ${{ inputs.session_minutes }}
         run: |
-          Write-Host '=================================================='
-          Write-Host 'Cloud PC pronto - conecte pelo Remote Desktop (mstsc)'
-          Write-Host "IP Tailscale : $env:TAILSCALE_IP"
-          Write-Host 'Usuario      : runneradmin'
-          Write-Host 'Senha        : seu secret RUSTDESK_PASSWORD (ou RDP_PASSWORD)'
-          Write-Host '=================================================='
+          $outLog = Join-Path $env:RUNNER_TEMP 'pinggy_out.txt'
+          $errLog = Join-Path $env:RUNNER_TEMP 'pinggy_err.txt'
 
+          function Start-PinggyTunnel {
+            if (Test-Path $outLog) { Remove-Item $outLog -Force }
+            if (Test-Path $errLog) { Remove-Item $errLog -Force }
+            $sshArgs = '-p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -R0:127.0.0.1:3389 tcp@a.pinggy.io'
+            $proc = Start-Process -FilePath 'ssh.exe' -ArgumentList $sshArgs -RedirectStandardOutput $outLog -RedirectStandardError $errLog -NoNewWindow -PassThru
+
+            $addr = ''
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 1
+              $text = ''
+              if (Test-Path $outLog) { $text += (Get-Content $outLog -Raw -ErrorAction SilentlyContinue) }
+              if (Test-Path $errLog) { $text += "`n" + (Get-Content $errLog -Raw -ErrorAction SilentlyContinue) }
+              if ($text -match 'tcp://([a-zA-Z0-9\.\-]+:\d+)') {
+                $addr = $Matches[1]
+                break
+              }
+              if ($proc.HasExited) { break }
+            }
+
+            if ([string]::IsNullOrWhiteSpace($addr)) {
+              Write-Host 'Log do tunel:'
+              if (Test-Path $outLog) { Get-Content $outLog -ErrorAction SilentlyContinue }
+              if (Test-Path $errLog) { Get-Content $errLog -ErrorAction SilentlyContinue }
+              throw 'Nao foi possivel obter endereco TCP do Pinggy.'
+            }
+            return @{ Proc = $proc; Addr = $addr }
+          }
+
+          $tunnel = Start-PinggyTunnel
           $end = (Get-Date).AddMinutes([int]$env:MINUTES)
+
           while ((Get-Date) -lt $end) {
+            if ($tunnel.Proc.HasExited) {
+              Write-Host 'Tunel expirou (limite de 60 min gratis) - reconectando automaticamente...'
+              $tunnel = Start-PinggyTunnel
+            }
             $remaining = [math]::Ceiling(($end - (Get-Date)).TotalMinutes)
-            Write-Host "Tempo restante: $remaining minutos."
+            Write-Host "mstsc -> $($tunnel.Addr)  |  Usuario: runneradmin  |  Restante: $remaining min"
             Start-Sleep -Seconds ([math]::Min(60, [math]::Max(1, ($end - (Get-Date)).TotalSeconds)))
           }
 
-      - name: Desconectar e limpar Tailscale
-        if: always()
-        run: |
-          $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
-          if (Test-Path $ts) { & $ts logout }
+          if ($tunnel.Proc -and -not $tunnel.Proc.HasExited) {
+            Stop-Process -Id $tunnel.Proc.Id -Force -ErrorAction SilentlyContinue
+          }
           Write-Host 'Sessao encerrada.'
-          exit 0
